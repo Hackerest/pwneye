@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Runtime directories now resolve to the invoking user's `~/.pwneye` when pwneye is run via sudo, and newly created cache/recording/snapshot files are owned by that user; `PWNEYE_HOME` can override the runtime directory.
+
 ### Added
+
+- RTSP interception via full-duplex ARP spoofing with `--intercept`, `--viewer HOST|*`, and `-i/--interface IFACE|all`
+- Capture of RTSP Basic/Digest authentication material plus live mirroring of active RTP sessions (UDP and TCP interleaved) into the dedicated viewer
+- TUI live status during ARP poisoning and RTSP interception, with automatic restoration of ARP tables and IPv4 forwarding on exit
 
 ## [1.3.2] - 2026-07-14 (Panopticon)
 

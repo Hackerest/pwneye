@@ -46,6 +46,7 @@ def _build_payload(
                 "password": attempt.password,
                 "protocol": attempt.protocol,
                 "url": attempt.url,
+                "input_kind": attempt.input_kind,
             }
             for attempt in attempts
         ],

@@ -146,13 +146,24 @@ def build_ffmpeg_capture_cmd(
     """
     Build the ffmpeg command used to capture an RTSP stream to a tolerant container.
     """
-    return [
+    cmd = [
         "ffmpeg",
         "-nostats",
         "-loglevel", "error",
-        "-rtsp_transport", attempt.protocol,
-        "-analyzeduration", "10M",
-        "-probesize", "10M",
+    ]
+    if attempt.input_kind == "sdp":
+        cmd.extend([
+            "-protocol_whitelist", "file,udp,rtp",
+            "-analyzeduration", "300000",
+            "-probesize", "65536",
+        ])
+    else:
+        cmd.extend([
+            "-rtsp_transport", attempt.protocol,
+            "-analyzeduration", "10M",
+            "-probesize", "10M",
+        ])
+    cmd.extend([
         "-y",
         "-i", attempt.url,
         "-map", "0:v:0",
@@ -160,7 +171,8 @@ def build_ffmpeg_capture_cmd(
         "-c", "copy",
         "-f", "matroska",
         str(temp_path),
-    ]
+    ])
+    return cmd
 
 
 def build_ffmpeg_finalize_cmd(

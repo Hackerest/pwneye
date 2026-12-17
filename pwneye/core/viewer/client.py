@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import tempfile
 import time
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QProcess, QPropertyAnimation, QParallelAnimationGroup, QTimer, QUrl, pyqtSignal, Qt
@@ -38,6 +39,7 @@ from pwneye.core.storage.media import (
     resolve_snapshot_path,
 )
 from pwneye.core.types import RtspAttempt, ViewerLaunchOptions, ViewerOnvifContext
+from pwneye.core.utils.ownership import chown_runtime_path, ensure_runtime_directory
 from pwneye.core.viewer.layout import MosaicLayout, build_mosaic_layout
 
 os.environ.setdefault(
@@ -77,23 +79,39 @@ def _build_ffmpeg_relay_cmd(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-rtsp_transport",
-        attempt.protocol,
-        "-analyzeduration",
-        "10M",
-        "-probesize",
-        "10M",
-        "-fflags",
-        "nobuffer",
-        "-flags",
-        "low_delay",
+    ]
+    if attempt.input_kind == "sdp":
+        cmd.extend([
+            "-protocol_whitelist",
+            "file,udp,rtp",
+            "-analyzeduration",
+            "300000",
+            "-probesize",
+            "65536",
+            "-flags",
+            "low_delay",
+        ])
+    else:
+        cmd.extend([
+            "-rtsp_transport",
+            attempt.protocol,
+            "-analyzeduration",
+            "10M",
+            "-probesize",
+            "10M",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+        ])
+    cmd.extend([
         "-i",
         attempt.url,
         "-map",
         "0:v:0",
         "-map",
         "0:a:0?",
-    ]
+    ])
 
     if compatibility_mode:
         cmd.extend(
@@ -156,16 +174,30 @@ def _build_ffmpeg_snapshot_cmd(
     """
     Build the ffmpeg command used to capture a single frame from an RTSP stream.
     """
-    return [
+    cmd = [
         "ffmpeg",
         "-nostats",
         "-hide_banner",
         "-loglevel",
         "error",
-        "-rtsp_transport",
-        attempt.protocol,
-        "-timeout",
-        "10000000",
+    ]
+    if attempt.input_kind == "sdp":
+        cmd.extend([
+            "-protocol_whitelist",
+            "file,udp,rtp",
+            "-analyzeduration",
+            "300000",
+            "-probesize",
+            "65536",
+        ])
+    else:
+        cmd.extend([
+            "-rtsp_transport",
+            attempt.protocol,
+            "-timeout",
+            "10000000",
+        ])
+    cmd.extend([
         "-i",
         attempt.url,
         "-map",
@@ -176,7 +208,22 @@ def _build_ffmpeg_snapshot_cmd(
         "2",
         "-y",
         str(output_path),
-    ]
+    ])
+    return cmd
+
+
+def _load_mirror_sources(attempt: RtspAttempt) -> dict | None:
+    """
+    Load the auxiliary mirror source paths attached to an intercepted SDP.
+    """
+    if attempt.input_kind != "sdp":
+        return None
+    sidecar = Path(f"{attempt.url}.sources.json")
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 @dataclass(frozen=True)
@@ -933,7 +980,7 @@ class MultiChannelViewer(QWidget):
         self.single_stream_mode = len(attempts) == 1
         self.onvif_context = onvif_context
         self.ptz_controller = (
-            onvifnet.PtzController(onvif_context)
+            onvifnet.AsyncPtzController(onvif_context)
             if onvif_context is not None and onvif_context.ptz_supported
             else None
         )
@@ -958,6 +1005,22 @@ class MultiChannelViewer(QWidget):
             )
             for index, (attempt, relay) in enumerate(zip(attempts, self.relays), start=1)
         ]
+        self._mirror_snapshot_sources: dict[int, list[str]] = {}
+        self._mirror_record_sources: dict[int, str] = {}
+        for stream_index, stream in enumerate(self.streams):
+            sources = _load_mirror_sources(stream.source_attempt)
+            if sources is None:
+                continue
+            snapshot_sources = []
+            for raw_path in sources.get("snapshot") or []:
+                path = str(raw_path)
+                if path and Path(path).exists():
+                    snapshot_sources.append(path)
+            self._mirror_snapshot_sources[stream_index] = snapshot_sources
+            record_path = sources.get("record")
+            if isinstance(record_path, str) and record_path and Path(record_path).exists():
+                self._mirror_record_sources[stream_index] = record_path
+
         self.layout_spec = build_mosaic_layout(len(self.streams))
         self.tiles: list[StreamTile] = []
 
@@ -970,7 +1033,7 @@ class MultiChannelViewer(QWidget):
         self.focus_offset_y = 0
         self.close_in_progress = False
         self.toast_notifications: list[ToastNotification] = []
-        self.snapshot_processes: list[tuple[QProcess, Path, Path, ToastNotification]] = []
+        self.snapshot_processes: list[tuple[QProcess, Path, Path, ToastNotification, str | None, int]] = []
         self.launch_options = launch_options or ViewerLaunchOptions()
         self.recording_process: QProcess | None = None
         self.recording_finalize_process: QProcess | None = None
@@ -1152,7 +1215,7 @@ class MultiChannelViewer(QWidget):
         self.zoom_reset_shortcut.activated.connect(self._reset_focus_zoom)
         self.zoom_reset_shortcut.setEnabled(False)
         self.ptz_status_timer = QTimer(self)
-        self.ptz_status_timer.setInterval(90)
+        self.ptz_status_timer.setInterval(50)
         self.ptz_status_timer.timeout.connect(self._poll_ptz_status)
         app = QApplication.instance()
         if app is not None:
@@ -1179,7 +1242,7 @@ class MultiChannelViewer(QWidget):
             self.recording_finalize_stderr_path.unlink(missing_ok=True)
         if self.recording_temp_path is not None:
             self.recording_temp_path.unlink(missing_ok=True)
-        for process, _output_path, stderr_path, toast in list(self.snapshot_processes):
+        for process, _output_path, stderr_path, toast, _source, _index in list(self.snapshot_processes):
             if process.state() != QProcess.ProcessState.NotRunning:
                 process.kill()
                 process.waitForFinished(200)
@@ -1192,7 +1255,11 @@ class MultiChannelViewer(QWidget):
         if app is not None:
             app.removeEventFilter(self)
         self.releaseKeyboard()
-        self._stop_ptz_motion(wait=False)
+        self._stop_ptz_motion(wait=True)
+        if self.ptz_controller is not None:
+            shutdown = getattr(self.ptz_controller, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
         self._stop_grid()
         for relay in self.relays:
             relay.cleanup()
@@ -1458,8 +1525,11 @@ class MultiChannelViewer(QWidget):
             return
 
         attempt = self.streams[self.focus_stream_index].source_attempt
+        record_source = self._mirror_record_sources.get(self.focus_stream_index)
+        if record_source:
+            attempt = replace(attempt, url=record_source)
         output_path = resolve_recording_path(None, self.target_host)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_runtime_directory(output_path.parent)
         temp_path = build_temp_recording_path(output_path)
         stderr_path = Path(tempfile.mkstemp(prefix="pwneye-viewer-record-", suffix=".log")[1])
 
@@ -1582,6 +1652,7 @@ class MultiChannelViewer(QWidget):
 
         if toast is not None:
             if success and output_path is not None:
+                chown_runtime_path(output_path)
                 toast.mark_success(
                     f"Recording saved in {output_path.resolve()}",
                     title="Recording saved",
@@ -1667,9 +1738,24 @@ class MultiChannelViewer(QWidget):
         if self.focus_stream_index is None:
             return
 
-        attempt = self.streams[self.focus_stream_index].source_attempt
+        stream_index = self.focus_stream_index
+        attempt = self.streams[stream_index].source_attempt
+        snapshot_source = None
+        if stream_index in self._mirror_snapshot_sources:
+            pool = self._mirror_snapshot_sources[stream_index]
+            if not pool:
+                self._push_toast(
+                    "Another snapshot is already in progress",
+                    title="Snapshot failed",
+                    error=True,
+                )
+                return
+            snapshot_source = pool.pop(0)
+            if snapshot_source:
+                attempt = replace(attempt, url=snapshot_source)
+
         output_path = resolve_snapshot_path(None, self.target_host)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_runtime_directory(output_path.parent)
         stderr_path = Path(tempfile.mkstemp(prefix="pwneye-viewer-snapshot-", suffix=".log")[1])
         pending_toast = self._push_toast(
             f"Saving screenshot in {output_path.resolve()}",
@@ -1683,22 +1769,28 @@ class MultiChannelViewer(QWidget):
         process.setStandardOutputFile(QProcess.nullDevice())
         process.setStandardErrorFile(str(stderr_path))
         process.finished.connect(
-            lambda _code, _status, proc=process, path=output_path, err=stderr_path, toast=pending_toast: self._handle_snapshot_finished(
+            lambda _code, _status, proc=process, path=output_path, err=stderr_path, toast=pending_toast, src=snapshot_source, idx=stream_index: self._handle_snapshot_finished(
                 proc,
                 path,
                 err,
                 toast,
+                src,
+                idx,
             )
         )
         process.errorOccurred.connect(
-            lambda _error, proc=process, path=output_path, err=stderr_path, toast=pending_toast: self._handle_snapshot_finished(
+            lambda _error, proc=process, path=output_path, err=stderr_path, toast=pending_toast, src=snapshot_source, idx=stream_index: self._handle_snapshot_finished(
                 proc,
                 path,
                 err,
                 toast,
+                src,
+                idx,
             )
         )
-        self.snapshot_processes.append((process, output_path, stderr_path, pending_toast))
+        self.snapshot_processes.append(
+            (process, output_path, stderr_path, pending_toast, snapshot_source, stream_index)
+        )
         process.start()
 
     def _push_toast(
@@ -1728,6 +1820,8 @@ class MultiChannelViewer(QWidget):
         output_path: Path,
         stderr_path: Path,
         toast: ToastNotification,
+        snapshot_source: str | None = None,
+        stream_index: int | None = None,
     ) -> None:
         process_info = next(
             (entry for entry in self.snapshot_processes if entry[0] is process),
@@ -1743,6 +1837,7 @@ class MultiChannelViewer(QWidget):
                 and output_path.exists()
                 and output_path.stat().st_size > 0
             ):
+                chown_runtime_path(output_path)
                 toast.mark_success(
                     f"Snapshot saved in {output_path.resolve()}",
                     title="Snapshot saved",
@@ -1756,6 +1851,14 @@ class MultiChannelViewer(QWidget):
         finally:
             stderr_path.unlink(missing_ok=True)
             process.deleteLater()
+            if (
+                snapshot_source
+                and stream_index is not None
+                and stream_index in self._mirror_snapshot_sources
+            ):
+                pool = self._mirror_snapshot_sources[stream_index]
+                if snapshot_source not in pool:
+                    pool.append(snapshot_source)
 
     def _remove_toast(self, toast: ToastNotification) -> None:
         if toast in self.toast_notifications:
@@ -1898,15 +2001,22 @@ class MultiChannelViewer(QWidget):
         self._refresh_focus_movement_badge()
 
     def _start_ptz_status_tracking(self) -> None:
-        if not self.ptz_supported:
+        if not self.ptz_supported or self.ptz_controller is None:
             return
 
+        start_tracking = getattr(self.ptz_controller, "start_tracking", None)
+        if callable(start_tracking):
+            start_tracking()
         self._poll_ptz_status()
         if not self.ptz_status_timer.isActive():
             self.ptz_status_timer.start()
 
     def _stop_ptz_status_tracking(self) -> None:
         self.ptz_status_timer.stop()
+        if self.ptz_controller is not None:
+            stop_tracking = getattr(self.ptz_controller, "stop_tracking", None)
+            if callable(stop_tracking):
+                stop_tracking()
         self.focus_ptz_position = None
         self.focus_ptz_display_position = None
         self.focus_ptz_last_sample_at = None
@@ -1921,7 +2031,11 @@ class MultiChannelViewer(QWidget):
         self.focus_ptz_last_sample_at = now
 
         previous_actual = self.focus_ptz_position
-        current_actual = self.ptz_controller.current_position()
+        get_position = getattr(self.ptz_controller, "get_position", None)
+        if callable(get_position):
+            current_actual = get_position()
+        else:
+            current_actual = self.ptz_controller.current_position()
         self.focus_ptz_position = current_actual
 
         if current_actual is not None and current_actual[0] is not None and current_actual[1] is not None:
@@ -2229,6 +2343,14 @@ class MultiChannelViewer(QWidget):
         if self.ptz_controller is None:
             return
 
+        set_motion = getattr(self.ptz_controller, "set_motion", None)
+        if callable(set_motion):
+            if pan == 0.0 and tilt == 0.0:
+                self.ptz_controller.stop_motion(wait=False)
+            else:
+                set_motion(pan=pan, tilt=tilt)
+            return
+
         if pan == 0.0 and tilt == 0.0:
             self.ptz_controller.stop()
             return
@@ -2239,7 +2361,10 @@ class MultiChannelViewer(QWidget):
         self.active_ptz_keys.clear()
         self._refresh_focus_movement_badge()
         if self.ptz_controller is not None:
-            if wait:
+            stop_motion = getattr(self.ptz_controller, "stop_motion", None)
+            if callable(stop_motion):
+                stop_motion(wait=wait)
+            elif wait:
                 self.ptz_controller.stop()
             else:
                 self.ptz_controller.stop_async()

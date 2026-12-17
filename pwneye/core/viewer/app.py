@@ -29,6 +29,7 @@ def _load_payload(
             password=item["password"],
             protocol=item["protocol"],
             url=item["url"],
+            input_kind=item.get("input_kind", "rtsp"),
         )
         for item in raw["attempts"]
     ]

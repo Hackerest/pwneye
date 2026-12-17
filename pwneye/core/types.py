@@ -31,6 +31,7 @@ class RtspAttempt:
     password: str
     protocol: str
     url: str
+    input_kind: str = "rtsp"
 
 @dataclass(frozen=True)
 class ViewerOnvifContext:
@@ -70,7 +71,13 @@ class TUI(Protocol):
     def debug(self, message: str) -> None: ...
 
     # Blocks / formatting
-    def block(self, content: Iterable[str] | Mapping[str, Any], indent: int = 3) -> None: ...
+    def block(
+        self,
+        content: Iterable[str] | Mapping[str, Any],
+        indent: int = 3,
+        *,
+        soft_wrap: bool = False,
+    ) -> None: ...
     def start_live(self, message: str, spinner: str = "dots") -> None: ...
     def update_live(self, message: str) -> None: ...
     def update_attempt_progress(self, completed: int, total: int, message: str) -> None: ...

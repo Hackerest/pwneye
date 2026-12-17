@@ -1,4 +1,7 @@
 import argparse
+import os
+import sys
+
 from rich_argparse import RichHelpFormatter
 
 from pwneye.core.utils.validators import validate_ip_or_domain, validate_port
@@ -53,6 +56,47 @@ def argparse_type(fn, *, name: str):
                 f"invalid {name}: {exc}"
             )
     return wrapper
+
+
+def _normalize_viewer_glob_expansion(argv: list[str]) -> list[str]:
+    """
+    Undo shell pathname expansion of an unquoted `--viewer *`.
+
+    A shell expands `--viewer *` into the current directory entries before
+    pwneye starts. When the arguments after --viewer exactly match those
+    entries, restore the intended wildcard value.
+    """
+    try:
+        viewer_index = argv.index("--viewer")
+    except ValueError:
+        return argv
+
+    end = viewer_index + 1
+    while end < len(argv) and not argv[end].startswith("-"):
+        end += 1
+
+    values = argv[viewer_index + 1:end]
+    if len(values) <= 1:
+        return argv
+
+    try:
+        entries = {name for name in os.listdir(".") if not name.startswith(".")}
+    except OSError:
+        return argv
+
+    if len(values) == len(entries) and set(values) == entries:
+        return argv[:viewer_index + 1] + ["*"] + argv[end:]
+
+    return argv
+
+
+def validate_intercept_viewer(value: str) -> str:
+    """
+    Validate the --viewer argument: "*" or an IP/hostname.
+    """
+    if value == "*":
+        return value
+    return validate_ip_or_domain(value)
 
 
 def validate_ptz_move(value: str) -> tuple[str, float]:
@@ -115,7 +159,7 @@ def parse_args(logger) -> argparse.Namespace:
             name="target"
         ),
         metavar="TARGET",
-        help="Target IP address or domain",
+        help="Target IP address or domain (camera IP for --intercept)",
     )
     targeting_mode.add_argument(
         "--discover",
@@ -280,6 +324,41 @@ def parse_args(logger) -> argparse.Namespace:
         help="Do not attempt to fetch or decode video streams",
     )
 
+    # RTSP Interception options
+
+    interception = parser.add_argument_group("RTSP Interception")
+    interception.add_argument(
+        "--intercept",
+        action="store_true",
+        help="Intercept live RTSP traffic via ARP spoofing (requires --capture-creds or --mirror; skips ONVIF and RTSP probing)",
+    )
+    interception.add_argument(
+        "--viewer",
+        type=argparse_type(
+            validate_intercept_viewer,
+            name="viewer",
+        ),
+        metavar="HOST|*",
+        default=None,
+        help="Viewer/client IP to intercept, or * for all hosts on the subnet",
+    )
+    interception.add_argument(
+        "-i", "--interface",
+        metavar="IFACE|all",
+        default=None,
+        help="Network interface for interception, or all (default: interface routing to TARGET)",
+    )
+    interception.add_argument(
+        "--capture-creds",
+        action="store_true",
+        help="Print new captured RTSP Basic credentials or Digest hashes as they appear (until CTRL-C)",
+    )
+    interception.add_argument(
+        "--mirror",
+        action="store_true",
+        help="Mirror the intercepted live RTSP flow without using credentials",
+    )
+
     # Cache options
 
     cache = parser.add_argument_group("Cache (Optional)")
@@ -330,7 +409,7 @@ def parse_args(logger) -> argparse.Namespace:
         help="Update pwneye to the latest version",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(_normalize_viewer_glob_expansion(sys.argv[1:]))
     if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
     args.rtsp_port_timeout = args.timeout if args.timeout is not None else 5
@@ -338,6 +417,32 @@ def parse_args(logger) -> argparse.Namespace:
 
     if args.update and (args.target or args.discover is not None or args.list_vendors or args.check_updates or args.clear_cache):
         parser.error("--update must be used as a standalone command")
+
+    if args.viewer is not None and not args.intercept:
+        parser.error("--viewer can only be used together with --intercept")
+    if args.interface is not None and not args.intercept:
+        parser.error("--interface can only be used together with --intercept")
+    if args.capture_creds and not args.intercept:
+        parser.error("--capture-creds can only be used together with --intercept")
+    if args.mirror and not args.intercept:
+        parser.error("--mirror can only be used together with --intercept")
+    if args.capture_creds and args.mirror:
+        parser.error("--capture-creds and --mirror cannot be used together")
+    if args.capture_creds and (args.record is not None or args.snapshot is not None):
+        parser.error("--capture-creds cannot be used together with --record or --snapshot")
+    if args.intercept and args.password is not None:
+        parser.error("--password cannot be used together with --intercept")
+    if args.intercept and args.username is not None:
+        parser.error("--username cannot be used together with --intercept")
+    if args.intercept:
+        if not args.target:
+            parser.error("--intercept requires --target")
+        if args.viewer is None:
+            parser.error("--intercept requires --viewer")
+        if not args.viewer:
+            parser.error("--viewer requires an IP address or *")
+        if not args.capture_creds and not args.mirror:
+            parser.error("--intercept requires either --capture-creds or --mirror")
 
     if not (args.target or args.discover is not None or args.list_vendors or args.check_updates or args.clear_cache or args.update):
         parser.error("one of --target or --discover is required")

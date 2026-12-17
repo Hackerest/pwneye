@@ -411,6 +411,189 @@ class PtzController:
 
         return x_value, y_value
 
+
+class AsyncPtzController:
+    """
+    Non-blocking PTZ controller used by the viewer.
+
+    Motion commands are coalesced onto a background worker so the GUI thread
+    never waits on ONVIF calls. Position polling runs on its own connection
+    and only refreshes a cached value read by the UI timer.
+    """
+
+    def __init__(
+        self,
+        context: ViewerOnvifContext,
+        *,
+        poll_interval: float = 0.35,
+        stop_timeout: float = 0.8,
+    ) -> None:
+        self.context = context
+        self.poll_interval = max(0.1, float(poll_interval))
+        self.stop_timeout = max(0.1, float(stop_timeout))
+
+        self._motion = PtzController(context)
+        self._status = PtzController(context)
+
+        self._cond = threading.Condition()
+        self._desired_motion: tuple[float, float] = (0.0, 0.0)
+        self._motion_version = 0
+        self._applied_version = 0
+        self._closed = False
+        self._motion_stopped = threading.Event()
+        self._motion_stopped.set()
+
+        self._stop_event = threading.Event()
+        self._tracking = threading.Event()
+        self._position_lock = threading.Lock()
+        self._position: tuple[float | None, float | None] | None = None
+
+        self._motion_thread = threading.Thread(
+            target=self._motion_loop,
+            name="pwneye-ptz-motion",
+            daemon=True,
+        )
+        self._status_thread = threading.Thread(
+            target=self._status_loop,
+            name="pwneye-ptz-status",
+            daemon=True,
+        )
+        self._motion_thread.start()
+        self._status_thread.start()
+
+    # ------------------------------------------------------------------
+    # Motion commands
+    # ------------------------------------------------------------------
+
+    def set_motion(self, *, pan: float = 0.0, tilt: float = 0.0) -> None:
+        target = (float(pan), float(tilt))
+        if target == (0.0, 0.0):
+            self.stop_motion(wait=False)
+            return
+
+        with self._cond:
+            if self._closed:
+                return
+            self._desired_motion = target
+            self._motion_version += 1
+            self._motion_stopped.clear()
+            self._cond.notify_all()
+
+    def stop_motion(self, *, wait: bool = False) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._desired_motion = (0.0, 0.0)
+            self._motion_version += 1
+            self._motion_stopped.clear()
+            self._cond.notify_all()
+
+        if wait:
+            self._motion_stopped.wait(timeout=self.stop_timeout)
+
+    def _motion_loop(self) -> None:
+        # Warm up the ONVIF PTZ connection before the first key press.
+        try:
+            self._motion._ensure_ready()
+        except Exception:
+            pass
+
+        last_target: tuple[float, float] = (0.0, 0.0)
+
+        while True:
+            with self._cond:
+                while not self._closed and self._motion_version == self._applied_version:
+                    self._cond.wait(timeout=0.5)
+                if self._closed:
+                    final_stop = True
+                    target = (0.0, 0.0)
+                else:
+                    final_stop = False
+                    self._applied_version = self._motion_version
+                    target = self._desired_motion
+
+            if final_stop:
+                try:
+                    if last_target != (0.0, 0.0):
+                        self._motion.stop()
+                except Exception:
+                    pass
+                finally:
+                    self._motion_stopped.set()
+                return
+
+            try:
+                if target == (0.0, 0.0):
+                    if last_target != (0.0, 0.0):
+                        self._motion.stop()
+                    last_target = (0.0, 0.0)
+                    self._motion_stopped.set()
+                else:
+                    self._motion.move(pan=target[0], tilt=target[1])
+                    last_target = target
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Position polling
+    # ------------------------------------------------------------------
+
+    def start_tracking(self) -> None:
+        with self._position_lock:
+            self._position = None
+        self._tracking.set()
+
+    def stop_tracking(self) -> None:
+        self._tracking.clear()
+        with self._position_lock:
+            self._position = None
+
+    def get_position(self) -> tuple[float | None, float | None] | None:
+        with self._position_lock:
+            return self._position
+
+    def _status_loop(self) -> None:
+        prepared = False
+        while not self._stop_event.is_set():
+            if not self._tracking.is_set():
+                if self._stop_event.wait(0.1):
+                    return
+                continue
+
+            if not prepared:
+                try:
+                    prepared = self._status._ensure_ready()
+                except Exception:
+                    prepared = False
+                if not prepared:
+                    if self._stop_event.wait(0.5):
+                        return
+                    continue
+
+            try:
+                position = self._status.current_position()
+            except Exception:
+                position = None
+
+            with self._position_lock:
+                self._position = position
+
+            if self._stop_event.wait(self.poll_interval):
+                return
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._motion_version += 1
+            self._cond.notify_all()
+        self._stop_event.set()
+
+        if self._motion_thread.is_alive():
+            self._motion_thread.join(timeout=self.stop_timeout)
+        if self._status_thread.is_alive():
+            self._status_thread.join(timeout=0.2)
+
+
 def probe_onvif_service(
     host: str,
     port: int,

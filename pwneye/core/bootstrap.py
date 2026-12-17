@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import List, Tuple, Optional
 
 from pwneye.config import PWNEYE_DIR, CACHE_DIR, RECORDINGS_DIR, SNAPSHOTS_DIR
+from pwneye.core.utils.ownership import chown_runtime_path
 
 def is_first_run() -> bool:
     """
@@ -51,17 +52,21 @@ def ensure_runtime_dirs() -> tuple[
     if not PWNEYE_DIR.exists():
         PWNEYE_DIR.mkdir(parents=True, exist_ok=True)
         pwneye_created = PWNEYE_DIR
+    chown_runtime_path(PWNEYE_DIR)
 
     if not CACHE_DIR.exists():
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cache_created = CACHE_DIR
+    chown_runtime_path(CACHE_DIR)
 
     if not RECORDINGS_DIR.exists():
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
         recordings_created = RECORDINGS_DIR
+    chown_runtime_path(RECORDINGS_DIR)
 
     if not SNAPSHOTS_DIR.exists():
         SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
         snapshots_created = SNAPSHOTS_DIR
+    chown_runtime_path(SNAPSHOTS_DIR)
 
     return pwneye_created, cache_created, recordings_created, snapshots_created

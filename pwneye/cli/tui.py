@@ -164,12 +164,16 @@ class TUI:
         self,
         content: Iterable[str] | Mapping[str, Any],
         indent: int = 3,
+        *,
+        soft_wrap: bool = False,
     ) -> None:
         """
         Print an indented block of text, surrounded by blank lines.
 
         - If content is a list/iterable of strings, each line is printed as-is.
         - If content is a dict, it is printed as `key: value`.
+        - With soft_wrap=True long lines are not wrapped by Rich, making them
+          easier to copy verbatim.
         """
         prefix = " " * indent
 
@@ -178,10 +182,13 @@ class TUI:
         if isinstance(content, dict):
             for key, value in content.items():
                 value = "(empty)" if not value else value
-                self.console.print(f"{prefix}[bold]{key}[/]: [grey70]{value}[/]")
+                self.console.print(
+                    f"{prefix}[bold]{key}[/]: [grey70]{value}[/]",
+                    soft_wrap=soft_wrap,
+                )
         else:
             for line in content:
-                self.console.print(f"{prefix}{line}")
+                self.console.print(f"{prefix}{line}", soft_wrap=soft_wrap)
 
         self.console.print()
 

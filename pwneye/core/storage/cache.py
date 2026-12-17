@@ -4,6 +4,7 @@ import re
 import yaml
 
 from pwneye.config import CACHE_DIR
+from pwneye.core.utils.ownership import chown_runtime_path, ensure_runtime_directory
 
 
 def _utc_now() -> str:
@@ -73,7 +74,7 @@ def save_target(host: str, data: dict) -> None:
     Save a target cache entry to disk.
     """
     path = _cache_path(host)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_runtime_directory(path.parent)
 
     target = data.setdefault("target", {})
     target.setdefault("host", host)
@@ -90,6 +91,7 @@ def save_target(host: str, data: dict) -> None:
             sort_keys=False,
             allow_unicode=False,
         )
+    chown_runtime_path(path)
 
 
 def count_entries() -> int:
