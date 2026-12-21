@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - RTSP interception via full-duplex ARP spoofing with `--intercept`, `--viewer HOST|*`, and `-i/--interface IFACE|all`
 - Capture of RTSP Basic/Digest authentication material plus live mirroring of active RTP sessions (UDP and TCP interleaved) into the dedicated viewer
-- TUI live status during ARP poisoning and RTSP interception, with automatic restoration of ARP tables and IPv4 forwarding on exit
+- TUI live status during ARP poisoning and RTSP interception, with graceful ARP restoration, SIGTERM/SIGHUP cleanup, low-latency RTP mirroring, and reliable `--force-reconnect` TCP RST retries for already-active local viewers
+- Interception ignores non-local/cloud camera traffic and the default gateway, keeps the ARP watcher answering requests after focusing, focuses immediately on new RTSP connections without blocking the main loop, exposes only the active video track in the mirror SDP (fixing multi-track/interleaved 2-3 camera black screens), protects fresh reconnects from stale TCP RST retries, waits with a bounded timeout for ARP restoration before restoring IPv4 forwarding, labels the help group `RTSP Interception (Optional)`, and reports clean CTRL-C cleanup output without spurious blank lines
 
 ## [1.3.2] - 2026-07-14 (Panopticon)
 

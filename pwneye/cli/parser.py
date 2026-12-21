@@ -326,7 +326,7 @@ def parse_args(logger) -> argparse.Namespace:
 
     # RTSP Interception options
 
-    interception = parser.add_argument_group("RTSP Interception")
+    interception = parser.add_argument_group("RTSP Interception (Optional)")
     interception.add_argument(
         "--intercept",
         action="store_true",
@@ -357,6 +357,11 @@ def parse_args(logger) -> argparse.Namespace:
         "--mirror",
         action="store_true",
         help="Mirror the intercepted live RTSP flow without using credentials",
+    )
+    interception.add_argument(
+        "--force-reconnect",
+        action="store_true",
+        help="Force the viewer to reconnect with a TCP RST when an already-active RTSP session is detected",
     )
 
     # Cache options
@@ -422,6 +427,8 @@ def parse_args(logger) -> argparse.Namespace:
         parser.error("--viewer can only be used together with --intercept")
     if args.interface is not None and not args.intercept:
         parser.error("--interface can only be used together with --intercept")
+    if args.force_reconnect and not args.intercept:
+        parser.error("--force-reconnect can only be used together with --intercept")
     if args.capture_creds and not args.intercept:
         parser.error("--capture-creds can only be used together with --intercept")
     if args.mirror and not args.intercept:

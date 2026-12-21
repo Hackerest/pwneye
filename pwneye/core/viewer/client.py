@@ -57,11 +57,12 @@ def _reserve_udp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _build_relay_output_url(port: int) -> str:
+def _build_relay_output_url(port: int, *, low_latency: bool = False) -> str:
     """
     Build the local UDP URL used by Qt to consume a relayed stream.
     """
-    return f"udp://127.0.0.1:{port}?overrun_nonfatal=1&fifo_size=5000000"
+    fifo_size = 16384 if low_latency else 5000000
+    return f"udp://127.0.0.1:{port}?overrun_nonfatal=1&fifo_size={fifo_size}"
 
 
 def _build_ffmpeg_relay_cmd(
@@ -85,9 +86,9 @@ def _build_ffmpeg_relay_cmd(
             "-protocol_whitelist",
             "file,udp,rtp",
             "-analyzeduration",
-            "300000",
+            "150000",
             "-probesize",
-            "65536",
+            "327680",
             "-flags",
             "low_delay",
         ])
@@ -109,9 +110,9 @@ def _build_ffmpeg_relay_cmd(
         attempt.url,
         "-map",
         "0:v:0",
-        "-map",
-        "0:a:0?",
     ])
+    if attempt.input_kind != "sdp":
+        cmd.extend(["-map", "0:a:0?"])
 
     if compatibility_mode:
         cmd.extend(
@@ -122,12 +123,20 @@ def _build_ffmpeg_relay_cmd(
                 "ultrafast",
                 "-tune",
                 "zerolatency",
+                # Keep the recovered MPEG-TS stream short-GOP so a viewer
+                # that joins or reconnects late gets a fresh keyframe with
+                # inline SPS/PPS almost immediately instead of a black screen.
                 "-pix_fmt",
                 "yuv420p",
-                "-c:a",
-                "aac",
             ]
         )
+        if attempt.input_kind == "sdp":
+            cmd.extend([
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+            ])
+        else:
+            cmd.extend(["-c:a", "aac"])
     else:
         cmd.extend(
             [
@@ -138,6 +147,8 @@ def _build_ffmpeg_relay_cmd(
             ]
         )
 
+    if attempt.input_kind == "sdp":
+        cmd.extend(["-muxdelay", "0", "-muxpreload", "0"])
     cmd.extend(
         [
             "-f",
@@ -212,6 +223,47 @@ def _build_ffmpeg_snapshot_cmd(
     return cmd
 
 
+def _sdp_media_ports(sdp_path: str) -> list[int]:
+    try:
+        content = Path(sdp_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    ports: list[int] = []
+    for line in content.splitlines():
+        if not line.startswith("m="):
+            continue
+        parts = line[2:].split()
+        if len(parts) < 2:
+            continue
+        try:
+            port = int(parts[1].split("/", 1)[0])
+        except ValueError:
+            continue
+        if port > 0:
+            ports.append(port)
+    return ports
+
+
+def _udp_port_in_use(port: int) -> bool:
+    for address in ("127.0.0.1", "0.0.0.0"):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            try:
+                probe.bind((address, port))
+            except OSError:
+                return True
+        finally:
+            probe.close()
+    return False
+
+
+def _udp_ports_bound(ports: list[int]) -> bool:
+    if not ports:
+        return False
+    return all(_udp_port_in_use(port) for port in ports)
+
+
 def _load_mirror_sources(attempt: RtspAttempt) -> dict | None:
     """
     Load the auxiliary mirror source paths attached to an intercepted SDP.
@@ -242,7 +294,10 @@ class RelayStreamSession:
         compatibility_mode: bool = False,
     ) -> None:
         self.port = _reserve_udp_port()
-        self.url = _build_relay_output_url(self.port)
+        self.url = _build_relay_output_url(
+            self.port,
+            low_latency=attempt.input_kind == "sdp",
+        )
         self.stderr_path = Path(
             tempfile.mkstemp(prefix="pwneye-viewer-relay-", suffix=".log")[1]
         )
@@ -806,7 +861,11 @@ class StreamTile(QFrame):
         self._set_status("Connecting..")
         self.reconnect_timer.stop()
         self.relay.start()
-        self.player_boot_timer.start(700)
+        attempt = self.stream.source_attempt
+        if attempt.input_kind == "sdp":
+            ports = _sdp_media_ports(attempt.url)
+            self._wait_for_relay_and_mark_ready(attempt.url, ports, 0)
+        self.player_boot_timer.start(50 if attempt.input_kind == "sdp" else 700)
         self.relay_watchdog.start()
 
     def stop(self) -> None:
@@ -816,6 +875,53 @@ class StreamTile(QFrame):
         self.relay_watchdog.stop()
         self.player.stop()
         self.relay.stop()
+
+    @staticmethod
+    def _mark_relay_ready(source_url: str) -> None:
+        try:
+            Path(f"{source_url}.ready").write_text("", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _mark_relay_ready_if_running(self, source_url: str) -> None:
+        if self.should_run:
+            self._mark_relay_ready(source_url)
+
+    def _wait_for_relay_and_mark_ready(
+        self,
+        source_url: str,
+        ports: list[int],
+        attempts: int,
+    ) -> None:
+        if not self.should_run:
+            return
+        relay_input_ready = not ports or _udp_ports_bound(ports)
+        # Wait until Qt's player has been told to play and has bound the
+        # local relay output port as well: flushing RTP before the player is
+        # listening can lose PAT/PMT and the first keyframe (black screen).
+        player_ready = (
+            self.player_boot_attempts > 0
+            and _udp_port_in_use(self.relay.port)
+        )
+        if (
+            self.player_boot_attempts > 0
+            and relay_input_ready
+            and (player_ready or attempts >= 30)
+        ):
+            QTimer.singleShot(
+                100,
+                lambda: self._mark_relay_ready_if_running(source_url),
+            )
+            return
+        if attempts >= 120:
+            self._mark_relay_ready(source_url)
+            return
+        QTimer.singleShot(
+            50,
+            lambda: self._wait_for_relay_and_mark_ready(
+                source_url, ports, attempts + 1
+            ),
+        )
 
     def _play_source(self) -> None:
         if self.has_gone_live or self.player_boot_attempts >= self.max_player_boot_attempts:
@@ -910,7 +1016,9 @@ class StreamTile(QFrame):
         self.player_boot_attempts = 0
         self._set_status("Trying to reconnect..")
         self.relay.start()
-        self.player_boot_timer.start(700)
+        self.player_boot_timer.start(
+            50 if self.stream.source_attempt.input_kind == "sdp" else 700
+        )
         self.relay_watchdog.start()
 
     def _set_status(self, text: str) -> None:

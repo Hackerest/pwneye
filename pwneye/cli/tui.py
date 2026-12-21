@@ -254,7 +254,6 @@ class TUI:
             self.console.file.write("\r\033[2K")
             self.console.file.flush()
             self.warning(message)
-            self.console.print()
 
     def confirm(
         self,

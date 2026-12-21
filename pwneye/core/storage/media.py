@@ -167,6 +167,20 @@ def build_ffmpeg_capture_cmd(
         "-y",
         "-i", attempt.url,
         "-map", "0:v:0",
+    ])
+    if attempt.input_kind == "sdp":
+        # RTP-over-SDP packets frequently carry no usable PTS/DTS for the
+        # stream-copy path, and an unused SDP audio track can stall probing.
+        # Transcode video only for mirror recordings so they stay reliable.
+        cmd.extend([
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p",
+            "-f", "matroska",
+            str(temp_path),
+        ])
+        return cmd
+    cmd.extend([
         "-map", "0:a:0?",
         "-c", "copy",
         "-f", "matroska",

@@ -97,6 +97,7 @@ def main() -> int:
         return exit_code
     except KeyboardInterrupt:
         tui.interrupted()
+        console.print()
         return ExitCode.USER_ABORT
 
 if __name__ == "__main__":
