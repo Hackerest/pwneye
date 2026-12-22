@@ -148,8 +148,8 @@ def parse_args(logger) -> argparse.Namespace:
     # Target selection
 
     targeting = parser.add_argument_group(
-        "Target Selection (required)",
-        "Choose either a single target or ONVIF discovery on the local network",
+        "Target Selection",
+        "Choose either a single target or ONVIF discovery on the local network (optional with --intercept, which targets the whole local network when omitted)",
     )
     targeting_mode = targeting.add_mutually_exclusive_group(required=False)
     targeting_mode.add_argument(
@@ -159,7 +159,7 @@ def parse_args(logger) -> argparse.Namespace:
             name="target"
         ),
         metavar="TARGET",
-        help="Target IP address or domain (camera IP for --intercept)",
+        help="Target IP address or domain (camera IP for --intercept; omit to intercept the whole local network)",
     )
     targeting_mode.add_argument(
         "--discover",
@@ -330,7 +330,7 @@ def parse_args(logger) -> argparse.Namespace:
     interception.add_argument(
         "--intercept",
         action="store_true",
-        help="Intercept live RTSP traffic via ARP spoofing (requires --capture-creds or --mirror; skips ONVIF and RTSP probing)",
+        help="Intercept live RTSP traffic via ARP spoofing (default: target whole local network, viewer *, capture credentials and mirror until CTRL-C; skips ONVIF and RTSP probing)",
     )
     interception.add_argument(
         "--viewer",
@@ -340,23 +340,28 @@ def parse_args(logger) -> argparse.Namespace:
         ),
         metavar="HOST|*",
         default=None,
-        help="Viewer/client IP to intercept, or * for all hosts on the subnet",
+        help="Viewer/client IP to intercept, or * for all hosts on the subnet (default with --intercept: *)",
     )
     interception.add_argument(
         "-i", "--interface",
         metavar="IFACE|all",
         default=None,
-        help="Network interface for interception, or all (default: interface routing to TARGET)",
+        help="Network interface for interception, or all (default: interface routing to TARGET, or the default interface when targeting the whole local network)",
     )
     interception.add_argument(
-        "--capture-creds",
+        "--only-creds",
         action="store_true",
-        help="Print new captured RTSP Basic credentials or Digest hashes as they appear (until CTRL-C)",
+        help="Capture credentials only without mirroring (keeps running until CTRL-C unless --exit-on-success)",
     )
     interception.add_argument(
-        "--mirror",
+        "--only-mirror",
         action="store_true",
-        help="Mirror the intercepted live RTSP flow without using credentials",
+        help="Mirror the intercepted live RTSP flow without capturing credentials (keeps running until CTRL-C unless --exit-on-success)",
+    )
+    interception.add_argument(
+        "--exit-on-success",
+        action="store_true",
+        help="Exit after the first hit (captured credentials or mirrored stream) instead of continuing until CTRL-C",
     )
     interception.add_argument(
         "--force-reconnect",
@@ -415,6 +420,7 @@ def parse_args(logger) -> argparse.Namespace:
     )
 
     args = parser.parse_args(_normalize_viewer_glob_expansion(sys.argv[1:]))
+    viewer_specified = args.viewer is not None
     if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
     args.rtsp_port_timeout = args.timeout if args.timeout is not None else 5
@@ -429,32 +435,33 @@ def parse_args(logger) -> argparse.Namespace:
         parser.error("--interface can only be used together with --intercept")
     if args.force_reconnect and not args.intercept:
         parser.error("--force-reconnect can only be used together with --intercept")
-    if args.capture_creds and not args.intercept:
-        parser.error("--capture-creds can only be used together with --intercept")
-    if args.mirror and not args.intercept:
-        parser.error("--mirror can only be used together with --intercept")
-    if args.capture_creds and args.mirror:
-        parser.error("--capture-creds and --mirror cannot be used together")
-    if args.capture_creds and (args.record is not None or args.snapshot is not None):
-        parser.error("--capture-creds cannot be used together with --record or --snapshot")
+    if args.only_creds and not args.intercept:
+        parser.error("--only-creds can only be used together with --intercept")
+    if args.only_mirror and not args.intercept:
+        parser.error("--only-mirror can only be used together with --intercept")
+    if args.exit_on_success and not args.intercept:
+        parser.error("--exit-on-success can only be used together with --intercept")
+    if args.only_creds and args.only_mirror:
+        parser.error("--only-creds and --only-mirror cannot be used together")
+    if args.only_creds and (args.record is not None or args.snapshot is not None):
+        parser.error("--only-creds cannot be used together with --record or --snapshot")
     if args.intercept and args.password is not None:
         parser.error("--password cannot be used together with --intercept")
     if args.intercept and args.username is not None:
         parser.error("--username cannot be used together with --intercept")
     if args.intercept:
-        if not args.target:
-            parser.error("--intercept requires --target")
+        if args.discover is not None:
+            parser.error("--discover cannot be used together with --intercept")
         if args.viewer is None:
-            parser.error("--intercept requires --viewer")
+            args.viewer = "*"
         if not args.viewer:
             parser.error("--viewer requires an IP address or *")
-        if not args.capture_creds and not args.mirror:
-            parser.error("--intercept requires either --capture-creds or --mirror")
 
-    if not (args.target or args.discover is not None or args.list_vendors or args.check_updates or args.clear_cache or args.update):
+    if not (args.intercept or args.target or args.discover is not None or args.list_vendors or args.check_updates or args.clear_cache or args.update):
         parser.error("one of --target or --discover is required")
 
     if args.record is not None and args.snapshot is not None:
         parser.error("--record and --snapshot cannot be used together")
 
+    args.viewer_specified = viewer_specified
     return args

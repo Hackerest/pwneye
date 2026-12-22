@@ -14,9 +14,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - RTSP interception via full-duplex ARP spoofing with `--intercept`, `--viewer HOST|*`, and `-i/--interface IFACE|all`
+- `--intercept` now defaults to targeting the whole local network when `-t` is omitted, uses `--viewer '*'`, enables both credential capture and stream mirroring, and runs until CTRL-C; added `--only-creds`/`--only-mirror` (replacing `--capture-creds`/`--mirror`) and `--exit-on-success`
+- Whole-network interception mode with pairwise ARP poisoning of discovered local hosts and multi-camera/multi-viewer RTSP session tracking
+- Explicit warning messages when `--intercept` defaults `--viewer` to `*` or `--target` to the whole local network, plus duplicate-camera stream suppression in continuous mode
 - Capture of RTSP Basic/Digest authentication material plus live mirroring of active RTP sessions (UDP and TCP interleaved) into the dedicated viewer
 - TUI live status during ARP poisoning and RTSP interception, with graceful ARP restoration, SIGTERM/SIGHUP cleanup, low-latency RTP mirroring, and reliable `--force-reconnect` TCP RST retries for already-active local viewers
-- Interception ignores non-local/cloud camera traffic and the default gateway, keeps the ARP watcher answering requests after focusing, focuses immediately on new RTSP connections without blocking the main loop, exposes only the active video track in the mirror SDP (fixing multi-track/interleaved 2-3 camera black screens), protects fresh reconnects from stale TCP RST retries, waits with a bounded timeout for ARP restoration before restoring IPv4 forwarding, labels the help group `RTSP Interception (Optional)`, and reports clean CTRL-C cleanup output without spurious blank lines
+- Interception ignores non-local/cloud camera traffic and the default gateway, keeps the ARP watcher answering requests after focusing, focuses immediately on new RTSP connections without blocking the main loop, exposes only the active video track in the mirror SDP (fixing multi-track/interleaved 2-3 camera black screens), protects fresh reconnects from stale TCP RST retries, resets RTSP TCP control connections for UDP-media sessions with `--force-reconnect`, de-duplicates and reassembles fragmented UDP RTP packets for stable mirroring, waits with a bounded timeout for ARP restoration before restoring IPv4 forwarding, labels the help group `RTSP Interception (Optional)`, and reports clean CTRL-C cleanup output without spurious blank lines
+- Updated `rich-argparse` to 1.8.0 for Python 3.15 compatibility while retaining support for Python 3.10+
+
+### Fixed
+
+- CTRL-C now stops interception with a single press: Scapy ARP scans propagate `KeyboardInterrupt` instead of swallowing it, recording/preview flows propagate interrupts back to the interception loop, and network cleanup ignores repeated CTRL-C presses until ARP restoration completes
+- Whole-network interception no longer tracks or warns about unrelated local TCP/UDP traffic such as RTP-like Amazon Echo/Alexa media: mid-stream warnings and `--force-reconnect` require RTSP control evidence or a tracked RTSP session for the camera/viewer pair
+- Hardened interception mirroring and `--force-reconnect`: media without a captured SDP over UDP or TCP interleaved now triggers an active-media reconnect warning so the control connection can be reset to obtain a fresh handshake, already-active UDP video RTP (H.264/H.265/common video payloads) is detected as video evidence even without prior RTSP control traffic while audio-like RTP remains ignored, track matching works without a mapped SETUP transport (including query-string control URLs), and RTCP packets are no longer forwarded as RTP
+- Continuous interception re-arms mid-stream `--force-reconnect` warnings after a reset with a short cooldown (so later missed-handshake sessions are reset again until CTRL-C), and a new stream from the same camera after closing the mirror viewer can reopen the viewer while concurrent duplicates are still skipped
+- Force-reconnect retries no longer reset a fresh handshake after a successful RST, focus resets on the newest active viewer/camera flows, and batched ARP refresh/restore keeps cleanup fast; credentials captured during reconnects are preserved
+- Added an iterative Scapy BPF frame-extraction compatibility shim to prevent macOS/BSD sniffer sockets from closing with `maximum recursion depth exceeded` during packet bursts
+- Improved interception reliability for active/reconnecting sessions: stalled RTSP sessions without captured media trigger a force-reconnect watchdog, unmatched-media tracks fall back to the unique video track or emit a warning instead of silently dropping media, and TCP flow parsing resets state when a reused 4-tuple starts a new SYN
 
 ## [1.3.2] - 2026-07-14 (Panopticon)
 

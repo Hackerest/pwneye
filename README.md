@@ -760,54 +760,61 @@ The interception workflow always skips ONVIF and normal RTSP probing. It is inte
 
 #### How it works
 
-1. **ARP setup.** `pwneye` resolves the target camera, the viewer address, the selected interface and the real MAC addresses involved. In a targeted run (`--viewer HOST`) it poisons the viewer's ARP entry for the camera and the camera's ARP entry for the viewer. In discovery mode (`--viewer '*'`) it scans the subnet for live hosts and poisons discovered local hosts toward the camera, plus the camera toward them, while skipping the default gateway. The ARP watcher stays active after focusing and always answers ARP requests for the camera with the poisoned mapping, so later resolutions cannot bypass the MITM. Focusing is immediate and non-blocking (pending host restorations run in the background), and a new RTSP TCP connection from a local host triggers focusing as early as the SYN packet. Camera cloud/internet flows are ignored by the RTSP analyzer.
-2. **Traffic forwarding.** IPv4 forwarding is enabled temporarily so packets continue flowing through the laptop between the two endpoints. The TUI shows a live spinner with the active interface, discovered host count and observed RTSP sessions.
-3. **Session tracking.** A BPF listener parses the RTSP handshake (`OPTIONS`, `DESCRIBE`, `SETUP`, `PLAY`), the SDP response, the negotiated `Transport` (UDP or TCP interleaved), and the `Authorization` headers. The first RTSP traffic from a viewer produces an highlighted observation; with `--viewer '*'`, `pwneye` immediately narrows the ARP poisoning to that viewer only and restores the other hosts.
-4. **Credential capture.** `Basic` credentials are decoded directly from the `Authorization` header. `Digest` challenges are preserved as raw material (username, realm, nonce, URI, method, response, algorithm, qop/nc/cnonce) without any built-in cracking.
-5. **Stream mirroring.** When no usable credentials are available, `pwneye` clones the active session: it rewrites the captured SDP toward a local UDP port, copies the camera RTP packets (UDP or TCP interleaved) into that local sink, and opens the regular dedicated viewer. The initial RTP is buffered only until the viewer relay is ready and then flushed immediately, so playback starts cleanly without accumulating latency backlog. The local SDP exposed to the viewer relay contains only the active negotiated video track (other SDP audio/video/application tracks are omitted, so multi-track/dual-video cameras cannot select the wrong stream or stall probing), and its H.264 output uses a short GOP for fast recovery. No packets are injected toward the camera and the original viewer keeps playing.
-6. **Cleanup.** On exit, CTRL-C, SIGTERM, or SIGHUP, `pwneye` warns that it is restoring the network, sends corrective ARP replies/requests repeatedly (with both station-source and targeted legitimate-source Ethernet frames) while IPv4 forwarding is still active, verifies that camera/viewer traffic is no longer arriving at our MAC (waiting with a live status up to a bounded timeout), restores the previous forwarding state, and removes temporary SDP/sink files. If a client still ignores the ARP correction until timeout, `pwneye` restores IPv4 forwarding anyway instead of leaving it enabled indefinitely.
+1. **ARP setup.** In targeted mode (`-t TARGET`) `pwneye` resolves the camera, the viewer, the selected interface and the real MAC addresses involved. With `--viewer HOST` it poisons the viewer's ARP entry for the camera and the camera's ARP entry for the viewer. With `--viewer '*'` it scans the subnet for live hosts and poisons discovered local hosts toward the camera, plus the camera toward them, while skipping the default gateway. The ARP watcher stays active after focusing and always answers ARP requests for the camera with the poisoned mapping, so later resolutions cannot bypass the MITM. Focusing is immediate and non-blocking (pending host restorations run in the background), and a new RTSP TCP connection from a local host triggers focusing as early as the SYN packet. In whole-network mode (no `-t`) `pwneye` scans the local subnet and installs full-duplex pairwise ARP poisoning between all discovered local hosts, skipping the gateway and its own addresses; the ARP watcher answers requests for local peers and poisons newly observed host pairs, while the RTSP analyzer tracks every camera and viewer session on the subnet. Camera cloud/internet flows are ignored by the RTSP analyzer.
+2. **Traffic forwarding.** IPv4 forwarding is enabled temporarily so packets continue flowing through the laptop between the endpoints. The TUI shows a live spinner with the active interface, discovered host count and observed RTSP sessions.
+3. **Session tracking.** A BPF listener parses the RTSP handshake (`OPTIONS`, `DESCRIBE`, `SETUP`, `PLAY`), the SDP response, the negotiated `Transport` (UDP or TCP interleaved), and the `Authorization` headers. The first RTSP traffic from a viewer produces an highlighted observation; in targeted `--viewer '*'` mode `pwneye` immediately narrows the ARP poisoning to that viewer only and restores the other hosts. In whole-network mode all discovered camera/viewer pairs remain tracked so multiple cameras and viewers can be intercepted, but unrelated local traffic is ignored: mid-stream RTP/TCP warnings (and `--force-reconnect`) require RTSP control evidence or a tracked session, so RTP-like traffic between non-camera devices (for example Amazon Echo/Alexa calls) is not classified as camera media or reset.
+4. **Credential capture.** `Basic` credentials are decoded directly from the `Authorization` header. `Digest` challenges are preserved as raw material (username, realm, nonce, URI, method, response, algorithm, qop/nc/cnonce) without any built-in cracking. Captured credentials are printed as they arrive; with the default mode interception keeps running and mirroring stays enabled.
+5. **Stream mirroring.** `pwneye` clones the active session: it rewrites the captured SDP toward a local UDP port, copies the camera RTP packets (UDP or TCP interleaved) into that local sink, and opens the regular dedicated viewer. UDP captures are de-duplicated (packets forwarded by the kernel can be observed twice), IPv4-fragmented RTP datagrams are reassembled, RTCP control packets are ignored, and track selection prioritizes the RTP payload type/ports so multi-track UDP/TCP sessions remain reliable even when a SETUP response or transport mapping was missed. The initial RTP is buffered only until the viewer relay is ready and then flushed immediately, so playback starts cleanly without accumulating latency backlog. The local SDP exposed to the viewer relay contains only the active negotiated video track (other SDP audio/video/application tracks are omitted, so multi-track/dual-video cameras cannot select the wrong stream or stall probing), and its H.264 output uses a short GOP for fast recovery. No packets are injected toward the camera and the original viewer keeps playing. When the mirror viewer closes, interception stays active until CTRL-C unless `--exit-on-success` was used. In continuous mode, if additional viewers connect to a camera that is already being mirrored, duplicate streams for that camera are ignored instead of opening another viewer.
+6. **Cleanup.** On exit, CTRL-C, SIGTERM, or SIGHUP, `pwneye` warns that it is restoring the network, sends corrective ARP replies/requests repeatedly (with both station-source and targeted legitimate-source Ethernet frames) while IPv4 forwarding is still active, verifies in targeted mode that camera/viewer traffic is no longer arriving at our MAC (waiting with a live status up to a bounded timeout), restores the previous forwarding state, and removes temporary SDP/sink files. In whole-network mode every poisoned host pair is restored using batched ARP sends so cleanup stays fast and reliable even with many hosts. If a client still ignores the ARP correction until timeout, `pwneye` restores IPv4 forwarding anyway instead of leaving it enabled indefinitely.
 
-This means the viewer session must be active **while** interception is running. Start playback after the spinner appears: DESCRIBE/SDP and SETUP are exchanged at the beginning of the session, so a stream started before `pwneye` was launched cannot be reconstructed without the handshake. With `--force-reconnect`, when mid-stream media from a local viewer is detected without handshake/SDP, `pwneye` focuses ARP interception on that viewer, injects forged TCP RST packets in both directions through the MITM, and repeats the reset with fresh sequence numbers every 0.75 s (up to 6 attempts). Retries stop as soon as a new TCP connection/handshake from that viewer is observed, and fresh connection flows are protected from stale resets. UDP RTSP sessions cannot be reset with a TCP RST.
+This means the viewer session must be active **while** interception is running. Start playback after the spinner appears: DESCRIBE/SDP and SETUP are exchanged at the beginning of the session, so a stream started before `pwneye` was launched cannot be reconstructed without the handshake. With `--force-reconnect`, when active RTP media from a local viewer is detected without handshake/SDP (over UDP or TCP interleaved), `pwneye` focuses ARP interception on that viewer (in targeted mode) and injects forged TCP RST packets on the viewer's RTSP TCP control connection through the MITM, even if the session was just observed. This also works when RTP media is carried over UDP: the control channel is still TCP, so pwneye identifies the media transport, uses the RTSP control flow (port 554 or a relaxed camera/viewer TCP fallback) and waits/retries for up to 90 s if the control connection is idle when interception starts. If an already-active UDP video stream is detected before any RTSP control traffic, pwneye recognizes common H.264/H.265/video RTP payloads (while ignoring audio-like and unrelated RTP) and uses that as video evidence to trigger the reset once the control flow becomes visible. If an RTSP session is observed but no media stream can be captured shortly after (for example because the handshake started before interception or a response/media packet was missed), pwneye also resets that viewer to obtain a fresh, complete handshake. Retries stop as soon as a new TCP connection/handshake from that viewer is observed, and fresh connection flows are protected from stale resets. In whole-network mode the reset is scoped to the camera/viewer pair from the detected mid-stream flow. In continuous mode `--force-reconnect` re-arms after each reset cycle with a short cooldown to avoid disrupting the fresh reconnect, so if another mid-stream session is detected later it can be reset again until CTRL-C.
 
 #### Basic usage
 
-Interception requires choosing one of two modes: `--capture-creds` to print new credentials as they are captured, or `--mirror` to ignore credentials and mirror the live stream.
+With no mode flag, `--intercept` enables both credential capture and stream mirroring and runs until CTRL-C. `--only-creds` disables mirroring, `--only-mirror` disables credential capture, and both keep running until CTRL-C unless `--exit-on-success` is given.
 
 ```bash
-# Mirror the live stream of one viewer/client talking to a camera
-sudo pwneye -t 192.168.1.135 --viewer 192.168.1.50 --intercept --mirror
+# Default: whole local network, viewer *, credentials + mirroring until CTRL-C
+sudo pwneye --intercept
 
-# Print new captured credentials until CTRL-C
-sudo pwneye -t 192.168.1.135 --viewer 192.168.1.50 --intercept --capture-creds
+# Whole local network, stop at the first credential or stream hit
+sudo pwneye --intercept --exit-on-success
 
-# Intercept the whole camera subnet, then automatically focus on the first viewer
-sudo pwneye -t 192.168.1.135 --viewer '*' --intercept --mirror
+# Target a single camera and the whole subnet, then focus on the first viewer
+sudo pwneye -t 192.168.1.135 --intercept
+
+# Mirror only the live stream of one viewer/client talking to a camera
+sudo pwneye -t 192.168.1.135 --viewer 192.168.1.50 --intercept --only-mirror
+
+# Print new captured credentials only until CTRL-C
+sudo pwneye -t 192.168.1.135 --viewer 192.168.1.50 --intercept --only-creds
 
 # Choose one interface or all matching interfaces
-sudo pwneye -t 192.168.1.135 --viewer '*' --intercept --mirror -i en0
-sudo pwneye -t 192.168.1.135 --viewer '*' --intercept --mirror -i all
+sudo pwneye --intercept -i en0
+sudo pwneye -t 192.168.1.135 --intercept -i all
 ```
 
 Useful interception options:
 
-- `--intercept`: enable ARP-based RTSP interception and skip ONVIF/RTSP probing
-- `-t, --target TARGET`: camera IPv4 address (or resolvable hostname)
-- `--viewer HOST|*`: viewer/client IPv4 address to MITM, or `*` for all live hosts on the subnet
-- `-i, --interface IFACE|all`: interface for interception; by default the interface routing to the target is used
-- `--capture-creds`: print new captured Basic credentials or raw Digest hash material as they appear and keep running until CTRL-C
-- `--mirror`: mirror the intercepted live RTSP flow without using credentials
+- `--intercept`: enable ARP-based RTSP interception and skip ONVIF/RTSP probing; defaults to whole local network, `--viewer '*'`, credentials + mirroring, and running until CTRL-C
+- `-t, --target TARGET`: camera IPv4 address (or resolvable hostname); omit it to target the whole local network
+- `--viewer HOST|*`: viewer/client IPv4 address to MITM, or `*` for all live hosts on the subnet (default with `--intercept`: `*`)
+- `-i, --interface IFACE|all`: interface for interception; by default the interface routing to TARGET, or the default outbound interface when no target is given
+- `--only-creds`: print new captured Basic credentials or raw Digest hash material as they appear without mirroring; keeps running until CTRL-C unless `--exit-on-success`
+- `--only-mirror`: mirror intercepted live RTSP flows without capturing/printing credentials; keeps running until CTRL-C unless `--exit-on-success`
+- `--exit-on-success`: exit after the first hit in any mode (captured credentials or a discovered mirrored stream)
 - `--force-reconnect`: when an already-active local session without SDP is observed, send TCP RST packets through the ARP MITM to make the viewer reconnect and expose a fresh handshake
 - `--no-video`: report captured credentials or stream details without opening the viewer
 - `--record`, `--snapshot`, `--legacy`, `--timeout`: reused with their usual meaning where applicable
 
-Exactly one of `--capture-creds` or `--mirror` is required with `--intercept`; they cannot be used together. `-u/--username` and `-p/--password` are rejected in interception mode because no credential bruteforce or cracking is performed there.
+`--only-creds` and `--only-mirror` cannot be used together. `--only-creds` cannot be combined with `--record` or `--snapshot`. `-u/--username` and `-p/--password` are rejected in interception mode because no credential bruteforce or cracking is performed there, and `--discover` cannot be combined with `--intercept`.
 
 #### Capturing credentials only
 
-`--capture-creds` behaves like the credential capture step of a responder-style workflow: it prints new captured material as soon as an `Authorization` header is seen, without opening the viewer or attempting offline cracking, and keeps listening until CTRL-C. Repeated captures of the same Basic credential or the same Digest nonce are suppressed so only new material is shown:
+`--only-creds` behaves like the credential capture step of a responder-style workflow: it prints new captured material as soon as an `Authorization` header is seen, without opening the viewer or attempting offline cracking, and keeps listening until CTRL-C (or stops at the first credential hit with `--exit-on-success`). Repeated captures of the same Basic credential or the same Digest nonce are suppressed so only new material is shown:
 
 ```bash
-sudo pwneye -t 192.168.1.135 --viewer 192.168.1.50 --intercept --capture-creds
+sudo pwneye -t 192.168.1.135 --viewer 192.168.1.50 --intercept --only-creds
 ```
 
 Example output:
@@ -835,12 +842,16 @@ Example output:
 
 The captured Digest response is bound to the exact method and URI shown in the output; those values (and the nonce) must be preserved if the hash is processed externally. When the challenge uses a format supported by hashcat (`MD5` or `MD5-sess`), `pwneye` also prints a ready-to-use hashcat `-m 11400` (`$sip$`) line highlighted in yellow. The formatter is protocol-independent and can represent Digest captures from any supported protocol using the same fields. Basic credentials are shown in clear text.
 
-#### Viewing the stream without credentials
+#### Viewing the stream with mirroring
 
-When the captured session cannot be authenticated (or when `--mirror` is used), `pwneye` mirrors the live stream into the dedicated viewer:
+With the default `--intercept` mode, streams are mirrored automatically while captured credentials are still printed. Use `--only-mirror` when you want live mirroring without credential output:
 
 ```bash
-sudo pwneye -t 192.168.1.135 --viewer '*' --intercept --mirror
+# Default: whole local network, credentials + mirroring
+sudo pwneye --intercept
+
+# Mirror only, stop at the first stream hit
+sudo pwneye -t 192.168.1.135 --intercept --only-mirror --exit-on-success
 ```
 
 Example session output:
@@ -863,11 +874,12 @@ Example session output:
 [info] Opening live preview in the dedicated client...
 ```
 
-The dedicated viewer receives the mirrored flow through a local SDP file. The `Snapshot` and `Record` controls in the focused view work normally because each action gets its own local UDP/SDP sink, so it does not collide with the live preview relay. `--record` and `--snapshot` can also be used from the CLI with the same interception session.
+The dedicated viewer receives the mirrored flow through a local SDP file. The `Snapshot` and `Record` controls in the focused view work normally because each action gets its own local UDP/SDP sink, so it does not collide with the live preview relay. `--record` and `--snapshot` can also be used from the CLI with the same interception session. By default closing the mirror viewer returns to interception and keeps listening until CTRL-C; add `--exit-on-success` to terminate after the first successful hit. A later new stream for the same camera (for example after a forced reconnect) can open the viewer again, while duplicate streams arriving concurrently from additional viewers of an already-mirrored camera are ignored.
 
 #### Limitations and safety
 
 - Interception only affects **IPv4 hosts on the same L2 broadcast domain** as the selected interface. It does not cross VLANs, routed subnets, VPNs, or Wi-Fi client isolation.
+- Whole-network mode (no `-t`) poisons pairwise ARP entries between all discovered local hosts, so local IPv4 traffic between those hosts traverses the laptop while interception is active. Prefer `-t CAMERA` when the camera is known, and avoid whole-network mode on large or busy networks.
 - Dynamic ARP Inspection, static ARP entries, port security and similar hardening can prevent or limit ARP poisoning. Wi-Fi access points may drop frames with spoofed source MACs, which can also make ARP restoration less reliable on wireless clients.
 - Encrypted/cloud/P2P camera tunnels are not decrypted by interception; it only understands plain RTSP and RTP traffic.
 - Stopping interception restores ARP entries and IPv4 forwarding, but some clients may need to reconnect their player if they held a poisoned ARP entry; always verify the cleanup messages before leaving a test network.

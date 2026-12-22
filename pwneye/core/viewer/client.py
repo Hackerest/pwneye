@@ -89,6 +89,10 @@ def _build_ffmpeg_relay_cmd(
             "150000",
             "-probesize",
             "327680",
+            "-buffer_size",
+            "8388608",
+            "-reorder_queue_size",
+            "64",
             "-flags",
             "low_delay",
         ])
