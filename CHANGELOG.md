@@ -5,32 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- Runtime directories now resolve to the invoking user's `~/.pwneye` when pwneye is run via sudo, and newly created cache/recording/snapshot files are owned by that user; `PWNEYE_HOME` can override the runtime directory.
+## [1.5.0] - 2026-12-24 (Panopticon)
 
 ### Added
 
-- RTSP interception via full-duplex ARP spoofing with `--intercept`, `--viewer HOST|*`, and `-i/--interface IFACE|all`
-- `--intercept` now defaults to targeting the whole local network when `-t` is omitted, uses `--viewer '*'`, enables both credential capture and stream mirroring, and runs until CTRL-C; added `--only-creds`/`--only-mirror` (replacing `--capture-creds`/`--mirror`) and `--exit-on-success`
-- Whole-network interception mode with pairwise ARP poisoning of discovered local hosts and multi-camera/multi-viewer RTSP session tracking
-- Explicit warning messages when `--intercept` defaults `--viewer` to `*` or `--target` to the whole local network, plus duplicate-camera stream suppression in continuous mode
-- Capture of RTSP Basic/Digest authentication material plus live mirroring of active RTP sessions (UDP and TCP interleaved) into the dedicated viewer
-- TUI live status during ARP poisoning and RTSP interception, with graceful ARP restoration, SIGTERM/SIGHUP cleanup, low-latency RTP mirroring, and reliable `--force-reconnect` TCP RST retries for already-active local viewers
-- Interception ignores non-local/cloud camera traffic and the default gateway, keeps the ARP watcher answering requests after focusing, focuses immediately on new RTSP connections without blocking the main loop, exposes only the active video track in the mirror SDP (fixing multi-track/interleaved 2-3 camera black screens), protects fresh reconnects from stale TCP RST retries, resets RTSP TCP control connections for UDP-media sessions with `--force-reconnect`, de-duplicates and reassembles fragmented UDP RTP packets for stable mirroring, waits with a bounded timeout for ARP restoration before restoring IPv4 forwarding, labels the help group `RTSP Interception (Optional)`, and reports clean CTRL-C cleanup output without spurious blank lines
+- RTSP interception via full-duplex ARP spoofing with `--intercept`, `--viewer HOST|*`, and `-i/--interface IFACE|all`; interception defaults to the whole local network with `--viewer '*'`, credential capture and stream mirroring enabled together, and continuous operation until CTRL-C
+- Interception modes `--only-creds`, `--only-mirror`, and `--exit-on-success`, explicit warnings when `--target` or `--viewer` defaults are assumed, and duplicate-camera suppression in continuous mode
+- Whole-network interception with pairwise ARP poisoning of discovered local hosts and multi-camera/multi-viewer RTSP session tracking
+- Capture of RTSP Basic/Digest authentication material, including ready-to-use hashcat `-m 11400` Digest lines, plus live mirroring of active RTP sessions (UDP and TCP interleaved) into the dedicated viewer
+- Non-blocking ONVIF PTZ controller for the dedicated viewer with coalesced background motion commands and asynchronous position polling
+- `--force-reconnect` support for already-active local RTSP sessions, including UDP media sessions, reset retries, continuous re-arming, stalled-session recovery, and automatic video RTP evidence detection
+- Interception TUI live status during ARP poisoning and mirroring, with graceful ARP restoration, SIGTERM/SIGHUP cleanup, and clean CTRL-C output
+
+### Changed
+
+- Runtime directories resolve to the invoking user's `~/.pwneye` when pwneye is run via sudo, newly created cache/recording/snapshot files are owned by that user, and `PWNEYE_HOME` can override the runtime directory
+- Dedicated viewer mirror playback uses low-latency SDP relay buffering, short-GOP recovery, isolated snapshot/record sinks, and clearer cache/focus handling
+- Interception ignores non-local/cloud camera traffic and the default gateway, limits whole-network tracking to RTSP/video evidence, and keeps the ARP watcher responsive after focusing
 - Updated `rich-argparse` to 1.8.0 for Python 3.15 compatibility while retaining support for Python 3.10+
 
 ### Fixed
 
-- CTRL-C now stops interception with a single press: Scapy ARP scans propagate `KeyboardInterrupt` instead of swallowing it, recording/preview flows propagate interrupts back to the interception loop, and network cleanup ignores repeated CTRL-C presses until ARP restoration completes
-- Whole-network interception no longer tracks or warns about unrelated local TCP/UDP traffic such as RTP-like Amazon Echo/Alexa media: mid-stream warnings and `--force-reconnect` require RTSP control evidence or a tracked RTSP session for the camera/viewer pair
-- Hardened interception mirroring and `--force-reconnect`: media without a captured SDP over UDP or TCP interleaved now triggers an active-media reconnect warning so the control connection can be reset to obtain a fresh handshake, already-active UDP video RTP (H.264/H.265/common video payloads) is detected as video evidence even without prior RTSP control traffic while audio-like RTP remains ignored, track matching works without a mapped SETUP transport (including query-string control URLs), and RTCP packets are no longer forwarded as RTP
-- Continuous interception re-arms mid-stream `--force-reconnect` warnings after a reset with a short cooldown (so later missed-handshake sessions are reset again until CTRL-C), and a new stream from the same camera after closing the mirror viewer can reopen the viewer while concurrent duplicates are still skipped
-- Force-reconnect retries no longer reset a fresh handshake after a successful RST, focus resets on the newest active viewer/camera flows, and batched ARP refresh/restore keeps cleanup fast; credentials captured during reconnects are preserved
-- Added an iterative Scapy BPF frame-extraction compatibility shim to prevent macOS/BSD sniffer sockets from closing with `maximum recursion depth exceeded` during packet bursts
-- Improved interception reliability for active/reconnecting sessions: stalled RTSP sessions without captured media trigger a force-reconnect watchdog, unmatched-media tracks fall back to the unique video track or emit a warning instead of silently dropping media, and TCP flow parsing resets state when a reused 4-tuple starts a new SYN
+- Stabilized UDP mirroring with RTP deduplication, IPv4 fragment reassembly, RTCP filtering, transport-less track matching, query-string control URL handling, and multi-track matching fallbacks
+- Hardened `--force-reconnect`: media without a captured SDP over UDP or TCP interleaved triggers an active-media reconnect warning, already-active UDP video RTP is recognized as video evidence, and fresh reconnects are protected from stale TCP RST retries
+- Batched ARP refresh and restore for reliable cleanup, and added an iterative Scapy BPF frame-extraction compatibility shim to prevent macOS/BSD sniffer sockets from failing with `maximum recursion depth exceeded`
+- CTRL-C now stops interception with a single press: Scapy ARP scans propagate keyboard interrupts, recording/preview flows propagate interrupts back to the interception loop, and network cleanup completes despite repeated SIGINT
+- TCP flow parsing resets state when a reused 4-tuple receives a new SYN, and unmatched media falls back to the unique video track or emits a reconnect warning instead of being dropped silently
+
+## [1.4.0] - 2026-11-09 (Panopticon)
+
+### Added
+
+- `--update` checks for a newer GitHub release and upgrades the running pipx installation from its original source
+- `--discover all` lists eligible IPv4 interfaces and their subnets, then cycles through them until CTRL-C
+- `--skip-reachability` (`-srt`) skips the initial reachability check and its confirmation prompt
+- Added `admintapo` to the common ONVIF usernames
+
+### Changed
+
+- ONVIF and RTSP bruteforce show a fixed-width percentage and completed/total counter for the current phase
+- `--timeout` now covers RTSP port discovery. Without an override, port checks use 5 seconds and stream probes retain their 10-second default
+- RTSP channel enumeration warns when a device appears to ignore channel IDs and asks whether to continue. The default is No
+
+### Fixed
+
+- Explicit empty usernames and passwords are honored for RTSP and ONVIF. For example, `-u admin -p ''` tests `admin` with an empty password instead of trying common passwords
 
 ## [1.3.2] - 2026-07-14 (Panopticon)
 
